@@ -1,0 +1,2 @@
+# 统一 LF 行尾，避免 CRLF 破坏 GitHub Actions 脚本执行与 Kconfig 解析
+* text=auto eol=lf
