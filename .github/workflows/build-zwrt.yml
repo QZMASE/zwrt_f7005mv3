@@ -128,7 +128,7 @@ jobs:
           cd zwrt
           make defconfig
           echo "===== 关键配置检查（make defconfig 补全依赖后）====="
-          grep -E 'DEVICE_zte_f7005mv3|TARGET_ROOTFS_INITRAMFS|ALL_KMODS|CONFIG_CCACHE=|luci-app-zte-sqm|luci-app-fwupdate|kmod-ubootenv-nvram' .config || true
+          grep -E 'DEVICE_zte_f7005mv3|TARGET_ROOTFS_INITRAMFS|ALL_KMODS|CONFIG_CCACHE=|luci-app-zte-sqm|luci-app-fwupdate' .config || true
 
       - name: Download sources
         working-directory: zwrt
@@ -144,7 +144,12 @@ jobs:
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             CCACHE_DIR="$PWD/.ccache" ccache -z || true
           fi
-          make -j$(nproc) || make -j1 V=s
+          # IGNORE_ERRORS=m：Linux 7.3 下部分 feeds 外部内核模块包未适配新内核 API
+          # （实测：fibocom-qmi-wwan 调用的 hrtimer_init 已被移除、libpfring/kmod-pf-ring
+          # 同类断裂）。=m 包编译失败自动跳过、不中断构建，其 apk 不会进入
+          # zwrt-kmods-packages；固件必需的 =y 包失败仍会中止构建（真正的错误不漏报）。
+          # 做法与 Nattsu39/ZWRT-builder（fxfall/ZWRT#274 报告者）一致。
+          make -j$(nproc) IGNORE_ERRORS=m || make -j1 V=s IGNORE_ERRORS=m
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             echo "===== ccache 命中率统计 ====="
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
