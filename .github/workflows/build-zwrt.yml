@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout config repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Free disk space
         run: |
@@ -66,9 +66,10 @@ jobs:
           echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      # （恢复用 cache/restore，保存拆到后面独立步骤：失败也要回写缓存）
       - name: Restore ccache & dl cache
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             zwrt/.ccache
@@ -87,6 +88,22 @@ jobs:
           # mkdir -p package/custom
           # git clone --depth=1 https://github.com/<owner>/<plugin-repo>.git package/custom/<plugin-repo>
           true
+
+      - name: Patch upstream all_kmods gaps
+        working-directory: zwrt
+        run: |
+          # 已知缺口：Linux 7.3.9 下 kmod-sound-core 的 FILES 无条件包含
+          # sound/core/snd-compress.ko，但内核构建并未生成该模块（与
+          # fxfall/ZWRT#274 同类的 7.3 适配缺口），导致 all_kmods 全量打包
+          # 在 kmod-sound-core 处失败。
+          # 规避：把 snd-compress 从 kmod-sound-core 的 FILES/AUTOLOAD 中移除。
+          # （ALSA 压缩音频支持，F7005MV3 无音频硬件，无任何影响；
+          #   其余 kmod-sound-* 均依赖本包，改配置排除会被反向强制选中，故打补丁）
+          # 上游修复后可删除本步骤。
+          if grep -q 'snd-compress' package/kernel/linux/modules/sound.mk; then
+            sed -i '/snd-compress/d' package/kernel/linux/modules/sound.mk
+            echo "已从 kmod-sound-core 移除 snd-compress（上游 all_kmods 缺口规避）"
+          fi
 
       - name: Update & install feeds
         working-directory: zwrt
@@ -111,7 +128,7 @@ jobs:
           cd zwrt
           make defconfig
           echo "===== 关键配置检查（make defconfig 补全依赖后）====="
-          grep -E 'DEVICE_zte_f7005mv3|TARGET_ROOTFS_INITRAMFS|ALL_KMODS|CONFIG_CCACHE=|luci-app-zte-sqm|luci-app-fwupdate' .config || true
+          grep -E 'DEVICE_zte_f7005mv3|TARGET_ROOTFS_INITRAMFS|ALL_KMODS|CONFIG_CCACHE=|luci-app-zte-sqm|luci-app-fwupdate|kmod-ubootenv-nvram' .config || true
 
       - name: Download sources
         working-directory: zwrt
@@ -133,16 +150,32 @@ jobs:
             CCACHE_DIR="$PWD/.ccache" ccache -s || true
           fi
 
+      # 无论成功失败都收集产物（失败时便于确认编译推进到了哪一步）
       - name: Collect artifacts
+        if: ${{ always() }}
         env:
           ALL_KMODS: ${{ inputs.all_kmods != false }}
         run: |
           mkdir -p release
-          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
-          if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
-            tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          if [ -d zwrt/bin/targets/zte/zx279133 ]; then
+            find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+            if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
+              tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+            fi
           fi
-          ls -lh release/
+          ls -lh release/ || true
+
+      # 无论成功失败都回写缓存：即使编译中途失败，已完成的工具链/内核缓存
+      # 下次仍可大幅提速（默认的 actions/cache 只在成功时保存）
+      - name: Save ccache & dl cache
+        if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.enable_ccache) }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
